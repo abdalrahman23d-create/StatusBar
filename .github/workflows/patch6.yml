@@ -1,0 +1,107 @@
+name: patch6
+on:
+  push:
+    paths: ['.github/workflows/patch6.yml']
+  workflow_dispatch:
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: build
+        run: |
+          set -e
+          SRC=$(ls *.apk | grep -i icontrol | head -1)
+          echo "source: $SRC"
+          curl -sL https://github.com/iBotPeaches/Apktool/releases/download/v2.12.0/apktool_2.12.0.jar -o apktool.jar
+          cat > patch.py <<'PY'
+          import re, glob, sys
+          variant = sys.argv[1]
+          d = sys.argv[2]
+          def sub_in(pattern, old, new, must=True):
+              n = 0
+              for f in glob.glob(d + pattern):
+                  s = open(f, encoding='utf-8').read()
+                  if old in s:
+                      c = s.count(old)
+                      open(f, 'w', encoding='utf-8').write(s.replace(old, new))
+                      n += c
+                      print('patched', old, '->', new, 'x', c, 'in', f)
+              if must and n == 0:
+                  sys.exit('ERROR: not found: ' + old)
+          sub_in('/smali*/dev/flexy/controlcenter/TranEntry.smali', 'com.android.systemui.animation.TrAnimController', 'com.transsion.systemui.controlcenter.ControlCenterAnimHelper')
+          if variant == 'B':
+              m = 0
+              for f in glob.glob(d + '/smali*/dev/ryo/liveblur/SbKeep.smali'):
+                  s = open(f, encoding='utf-8').read()
+                  pat = re.compile(r'(\.method [^\n]*killStockNc\(\)Z\n)(.*?)(\.end method)', re.S)
+                  s2, c = pat.subn(lambda x: x.group(1) + '    .locals 1\n    const/4 v0, 0x0\n    return v0\n' + x.group(3), s)
+                  if c:
+                      open(f, 'w', encoding='utf-8').write(s2)
+                      m += c
+                      print('patched killStockNc in', f)
+              if m == 0:
+                  sys.exit('ERROR: killStockNc not found')
+          if variant == 'E':
+              sub_in('/smali*/dev/flexy/controlcenter/TranEntry.smali', '"loadDimens"', '"loadDimensX"')
+              sub_in('/smali*/dev/ryo/liveblur/Hook.smali', '"com.transsion.systemui.shade.panel.TrPanelViewPagerController"', '"com.android.systemui.statusbar.phone.PhoneStatusBarViewController"')
+              sub_in('/smali*/dev/ryo/liveblur/Hook.smali', '"handleExternalInterceptTouch"', '"onTouch"')
+              sub_in('/smali*/dev/ryo/liveblur/Hook.smali', '"handleExternalTouch"', '"onTouch"')
+              getter = None
+              for f in glob.glob(d + '/smali*/dev/ryo/liveblur/Hook.smali'):
+                  txt = open(f, encoding='utf-8').read()
+                  for mm in re.finditer(r'\.method static synthetic (access\$\d+)\(Ldev/ryo/liveblur/Hook;\)Z(.*?)\.end method', txt, re.S):
+                      if '->toNotif:Z' in mm.group(2):
+                          getter = mm.group(1)
+              if not getter:
+                  sys.exit('ERROR: toNotif getter not found')
+              print('getter =', getter)
+              done = 0
+              rx = re.compile(r'(invoke-static \{v\d+\}, Ldev/ryo/liveblur/Hook;->' + re.escape(getter) + r'\(Ldev/ryo/liveblur/Hook;\)Z\s+move-result (v\d+)\s+)(if-(eqz|nez) \2, :\w+)')
+              for f in glob.glob(d + '/smali*/dev/ryo/liveblur/Hook$*.smali'):
+                  txt = open(f, encoding='utf-8').read()
+                  def rep(m):
+                      val = '0x1' if m.group(4) == 'eqz' else '0x0'
+                      print('forcing', m.group(2), '=', val, 'before', m.group(3))
+                      return m.group(1) + 'const/16 ' + m.group(2) + ', ' + val + '\n\n    ' + m.group(3)
+                  new_txt, c = rx.subn(rep, txt)
+                  if c:
+                      open(f, 'w', encoding='utf-8').write(new_txt)
+                      done += c
+                      print('patched', c, 'branch(es) in', f)
+              if done != 1:
+                  sys.exit('ERROR: expected exactly 1 branch, found ' + str(done))
+          PY
+          cat > repack.py <<'PY'
+          import zipfile, sys
+          src, dst = sys.argv[1], sys.argv[2]
+          zi = zipfile.ZipFile(src)
+          zo = zipfile.ZipFile(dst, 'w')
+          for i in zi.infolist():
+              data = zi.read(i.filename)
+              if i.filename.startswith('META-INF/') and i.filename.endswith(('.SF', '.RSA', '.MF')):
+                  continue
+              comp = zipfile.ZIP_STORED if i.filename == 'resources.arsc' else zipfile.ZIP_DEFLATED
+              zo.writestr(i.filename, data, compress_type=comp)
+          zo.close()
+          PY
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=local"
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          mkdir -p out
+          for V in E; do
+            rm -rf dec
+            java -jar apktool.jar d -r -f "$SRC" -o dec
+            python3 patch.py $V dec
+            java -jar apktool.jar b dec -o raw$V.apk
+            python3 repack.py raw$V.apk st$V.apk
+            $BT/zipalign -f -p 4 st$V.apk al$V.apk
+            $BT/apksigner sign --ks k.jks --ks-pass pass:android --key-pass pass:android --out out/iControlCenter-patch-$V.apk al$V.apk
+            $BT/apksigner verify out/iControlCenter-patch-$V.apk
+          done
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: icc-patched
+          path: out/*.apk
